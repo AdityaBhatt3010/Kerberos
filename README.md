@@ -1,6 +1,6 @@
 # 🔐 Kerberos: The Ultimate Active Directory Authentication, Exploitation & Defence Guide
 
-> Understanding Kerberos from the ground up — protocol architecture, authentication flow, ticket mechanics, enumeration, exploitation techniques, detection, mitigation and practical Active Directory labs.
+> Understanding Kerberos from the ground up: protocol architecture, authentication flow, ticket mechanics, enumeration, exploitation techniques, detection, mitigation and practical Active Directory labs.
 
 ![](AD/8/Cover.png)
 
@@ -1043,6 +1043,205 @@ A valid domain user can generally request service tickets for SPN-associated acc
 The security exposure comes from weak service account passwords, not from the mere existence of Kerberos.
 
 ---
+
+## 7.10 Additional Practical Kerberos Ticket-Forgery PoCs
+
+The Kerberoasting exercise above focuses on requesting service tickets and assessing their encrypted material offline. The following techniques are separate post-compromise ticket-forgery scenarios. They are included as additional practical demonstrations and are **not steps in the AD Genesis Kerberoasting workflow**.
+
+These examples are intended for an isolated, authorised lab. Values in angle brackets are placeholders and must be replaced with values from the lab. Do not reuse secrets or hashes from another environment.
+
+### 7.10.1 Silver Ticket Attack
+
+A Silver Ticket is a forged Kerberos service ticket (TGS) scoped to a particular service on a particular host. Unlike a Golden Ticket, it uses key material belonging to the account running the target service rather than the `krbtgt` account.
+
+**Lab prerequisite**
+
+For this example, assume a SQL Server service is actually running on `WS1.Adi.com` and has this SPN registered to its service account:
+
+``` text
+MSSQLSvc/WS1.Adi.com:1433
+```
+
+The SPN, target service, and service account must match the real lab configuration. The example does not imply that SQL Server is installed on WS1.
+
+**A: WS1 --- PowerShell (Administrator), using Rubeus**
+
+``` powershell
+Rubeus.exe silver /service:MSSQLSvc/WS1.Adi.com:1433 /rc4:<service_account_NTLM_hash> /sid:<Adi.com_domain_SID> /user:Administrator /ptt
+```
+
+![](AD/7/24.png)
+
+Parameter overview:
+
+- `/service`: The target SPN, including service class, hostname and port where applicable.
+- `/rc4`: The NTLM hash of the account running the target service.
+- `/sid`: The domain SID for `Adi.com`.
+- `/user`: The identity represented in the forged ticket.
+- `/ptt`: Attempts to pass the generated ticket into the current logon session.
+
+**Alternative: Mimikatz**
+
+``` text
+mimikatz # kerberos::golden /user:Administrator /domain:Adi.com /sid:<Adi.com_domain_SID> /target:WS1.Adi.com /service:MSSQLSvc /rc4:<service_account_NTLM_hash> /ptt
+```
+
+![](AD/7/25.png)
+
+Although the Mimikatz module is named `kerberos::golden`, specifying `/target` and `/service` makes this a service-ticket operation: a Silver Ticket, not a domain-wide Golden Ticket.
+
+**What to validate**
+
+- Confirm that the ticket appears in the intended logon session using `klist`.
+- Test access only to the configured target service.
+- Confirm the effective permissions at the service; a forged identity in a ticket does not guarantee that the service will authorise every requested action.
+
+A Silver Ticket can potentially be presented without a normal TGS request to the Domain Controller. Consequently, the Domain Controller may not have a corresponding Event ID 4769 for that forged ticket. Service-side telemetry and unusual access on the target host are therefore important.
+
+The ticket is limited to the specified service on the specified host. Its effective access depends on the service's validation and authorisation behaviour. Rotating the service account password invalidates tickets forged with the old key material.
+
+### 7.10.2 Golden Ticket Attack
+
+A Golden Ticket is a forged Kerberos Ticket Granting Ticket (TGT). It relies on the `krbtgt` account's key material, which protects TGTs in the domain. This is a post-compromise technique: obtaining the required `krbtgt` secret is a prerequisite.
+
+**Important:** The following is a separate lab demonstration. It is not part of the AD Genesis Kerberoasting PoC.
+
+**Step 1: Identify the `krbtgt` account material**
+
+In an appropriately controlled lab where the operator has the required Domain Controller privileges, the AD-Reaper demonstration used Mimikatz to inspect the `krbtgt` account:
+
+``` text
+mimikatz # lsadump::lsa /inject /name:krbtgt
+```
+
+![](AD/7/22.png)
+
+The output contains sensitive key material. Do not publish or commit real hashes or keys. The domain SID and the relevant `krbtgt` key material are required for the ticket-forgery demonstration.
+
+An alternative method documented in the source PoC is DCSync:
+
+``` text
+lsadump::dcsync /user:<DOMAIN>\krbtgt
+```
+
+Use placeholders in documentation and screenshots; never include reusable lab secrets in a public repository.
+
+**Step 2: Generate a Golden Ticket with Mimikatz**
+
+``` text
+mimikatz # kerberos::golden /user:Administrator /domain:Adi.com /sid:<Adi.com_domain_SID> /krbtgt:<krbtgt_NTLM_hash> /id:500
+```
+
+![](AD/7/23.png)
+
+The main parameters are:
+
+- `/user`: The identity represented by the forged ticket.
+- `/domain`: The Active Directory DNS domain.
+- `/sid`: The domain SID.
+- `/krbtgt`: The `krbtgt` key material used to protect the forged TGT.
+- `/id`: The user RID represented in the ticket; `500` is the built-in Administrator RID.
+
+The recorded AD-Reaper run generated a ticket file named `ticket.kirbi`. Ticket generation and ticket use are separate stages.
+
+**Step 3: Pass the generated ticket into a logon session**
+
+If the ticket was saved to a file, Mimikatz provides the ticket-loading operation:
+
+``` text
+mimikatz # kerberos::ptt ticket.kirbi
+```
+
+Then inspect the current ticket cache:
+
+``` cmd
+klist
+```
+
+A ticket appearing in the cache confirms that it was loaded into that logon session; it does **not** by itself prove that a target service accepted it or that the represented identity has the expected effective access.
+
+**Alternative: Rubeus**
+
+The source PoC also records this Rubeus command pattern:
+
+``` powershell
+Rubeus.exe golden /rc4:<krbtgt_NTLM_hash> /domain:Adi.com /sid:<Adi.com_domain_SID> /user:Administrator /ptt
+```
+
+**Validation caveat**
+
+A successful ticket-generation message is not proof of successful domain access. Validate separately by checking the ticket cache and testing access to an authorised lab resource. Record which logon session was used and which resource accepted or rejected the ticket.
+
+A Golden Ticket can undermine Kerberos trust across the affected domain. If `krbtgt` compromise is confirmed, recovery requires a carefully planned double reset of the `krbtgt` password, allowing for replication and operational requirements between resets.
+
+### 7.10.3 Diamond Ticket Attack
+
+A Diamond Ticket differs from a Golden Ticket because it begins with a genuine TGT issued by the Domain Controller. The ticket is then modified, including its Privilege Attribute Certificate (PAC), and reconstructed using the relevant `krbtgt` key material.
+
+This generally requires:
+
+- Valid credentials for a domain account.
+- Connectivity to the Domain Controller.
+- The relevant `krbtgt` key material; the source PoC uses an AES-256 key.
+
+**High-level workflow**
+
+1.  Authenticate as a legitimate domain user and obtain a genuine TGT. 2.  Use the relevant `krbtgt` key material to process the ticket. 3.  Modify the PAC claims, such as the represented identity or group membership. 4.  Recalculate the required signatures and re-encrypt the modified ticket. 5.  Use the resulting ticket in the intended logon session.
+
+For example, a modified PAC may contain the Domain Admins group RID (`512`). This changes claims in the ticket; it does not change the user's actual Active Directory group membership.
+
+**A: WS1 --- PowerShell (Administrator), using Rubeus**
+
+``` powershell
+Rubeus.exe diamond /domain:Adi.com /user:<valid_domain_user> /password:<account_password> /dc:DC.Adi.com /enctype:aes256 /krbkey:<krbtgt_AES256_key> /ticketuser:Administrator /ticketuserid:500 /groups:512 /ptt
+```
+
+![](AD/7/28.png)
+
+Parameter overview:
+
+- `/domain`: The Active Directory domain.
+- `/user` and `/password`: Valid credentials used to request the original TGT.
+- `/dc`: The Domain Controller used for the genuine TGT request.
+- `/enctype:aes256`: Specifies AES-256 for the ticket operation.
+- `/krbkey`: The relevant `krbtgt` AES key.
+- `/ticketuser`: The identity represented in the modified ticket.
+- `/ticketuserid`: The RID associated with that identity.
+- `/groups`: Group RIDs included in the modified PAC.
+- `/ptt`: Attempts to pass the resulting ticket into the current logon session.
+
+This is a parameterised template, not evidence that the credentials, key or group claims exist in the current lab. The source PoC used a separate external lab for this demonstration.
+
+**Golden Ticket vs. Diamond Ticket**
+
+- A **Golden Ticket** is forged without first obtaining a genuine TGT from the Domain Controller.
+- A **Diamond Ticket** starts with a genuine TGT issued by the Domain Controller and then modifies it.
+
+Because a Diamond Ticket includes a legitimate initial authentication exchange, detection based only on an unusual absence of preceding TGT activity may miss the broader sequence. AES use does not make the technique invisible: anomalous PAC contents, unexpected privileged claims, endpoint activity and unusual access patterns remain useful investigation leads.
+
+### 7.10.4 Comparing the Three Ticket-Forgery Techniques
+
+----------------------------------------------------------------------- Attribute         Silver Ticket     Golden Ticket     Diamond Ticket ----------------- ----------------- ----------------- ----------------- Ticket type       Service ticket    Ticket Granting   Modified, (TGS)             Ticket (TGT)      legitimately issued TGT
+
+Primary key       Target service    `krbtgt` key      `krbtgt` key material          account key       material          material, preferably AES
+
+Additional        Matching target   Compromised       Valid domain requirement       service and SPN   `krbtgt` material credentials and DC connectivity
+
+Scope             One service on    Potentially       Potentially one host          domain-wide       domain-wide
+
+Initial DC        No normal TGS     No genuine TGT    A genuine TGT interaction       request is        request is        request occurs required for the  required for the  first forged ticket     forged ticket
+
+Defensive focus   Service-side      Kerberos          Correlation of telemetry and     anomalies and     legitimate service-account   `krbtgt`          authentication protection        protection        with PAC anomalies -----------------------------------------------------------------------
+
+### 7.10.5 Detection Considerations
+
+The three techniques create different investigation opportunities:
+
+- **Silver Ticket:** The forged service ticket may be presented directly to the target service without a corresponding TGS request to the Domain Controller. Review service-side logs and unusual access on the target host.
+- **Golden Ticket:** Investigate unusual ticket lifetimes, unexpected encryption types, anomalous group claims and suspicious Kerberos activity.
+- **Diamond Ticket:** Correlate the legitimate TGT request with endpoint telemetry, PAC-related anomalies and unexpected privileged access.
+
+No single indicator is sufficient on its own. Baseline normal Kerberos encryption types, ticket lifetimes and authentication patterns before treating an anomaly as malicious.
 
 # 8. Other Useful Kerberos Tools
 
